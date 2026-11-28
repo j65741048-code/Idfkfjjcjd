@@ -1,1 +1,417 @@
+name: Loconautics Custom Addon Builder
 
+# Shows up in the Actions list as e.g. "Build Loconautics-Custom-Addon 0.1.5BETA"
+run-name: "Build ${{ inputs.jar_name || 'Loconautics-Custom-Addon' }} ${{ inputs.version }}"
+
+# This workflow does NOT compile code. It takes a finished Loconautics jar and packs it
+# into a .jar with your name, changelog and icon. It finds the finished mod here:
+#  1. extracted mod files in your repo (a META-INF/neoforge.mods.toml folder)
+#  2. a .zip or .jar in your repo that contains the mod (newest name wins)
+#  3. nothing in the repo? It downloads the official release jar from UPSTREAM_REPO
+# To COMPILE source code instead, use build-gradle.yml.
+#
+# Two ways to start a build:
+#  1. Automatically on every push/commit (name "Loconautics-Custom-Addon", changelog = commit message)
+#  2. Manually: Actions > Loconautics Custom Addon Builder > Run workflow (custom name/changelog)
+on:
+  push:
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+    inputs:
+      jar_name:
+        description: "Name of the jar (without .jar)"
+        required: true
+        default: "Loconautics-Custom-Addon"
+        type: string
+      mod_name:
+        description: "Name shown in the in-game Mods list"
+        required: false
+        default: "Loconautics Custom Addon"
+        type: string
+      version:
+        description: "Optional version added to the name, e.g. 0.1.5BETA"
+        required: false
+        default: ""
+        type: string
+      changelog:
+        description: "Changelog. Separate entries with | e.g. Added station button | Fixed ponder"
+        required: true
+        default: "No changelog provided"
+        type: string
+      release_tag:
+        description: "Optional: official release tag to download when your repo has no mod. Empty = newest stable"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Also publish the jar as a GitHub Release (easy direct download on phone)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write # only used by the optional release step
+
+env:
+  # Put your own icon in the repo root with this name and it is used. If it is missing,
+  # a built-in brass train icon is used, so the icon ALWAYS changes.
+  # Either way it ends up as icon.png at the root of the jar and the mod's
+  # neoforge.mods.toml is rewritten to logoFile="icon.png".
+  ICON_SOURCE: custom_icon.png
+  # Where the official releases come from when your repo has no mod of its own
+  UPSTREAM_REPO: Creators-of-Locomotion/Create-Loconautics
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare name and changelog
+        shell: bash
+        env:
+          JAR_NAME: ${{ inputs.jar_name || 'Loconautics-Custom-Addon' }}
+          MOD_NAME: ${{ inputs.mod_name || 'Loconautics Custom Addon' }}
+          VERSION: ${{ inputs.version }}
+          CHANGELOG: ${{ inputs.changelog || github.event.head_commit.message || 'No changelog provided' }}
+        run: |
+          # Keep only safe filename characters
+          CLEAN_NAME="$(printf '%s' "$JAR_NAME" | tr -c 'A-Za-z0-9._-' '_')"
+          CLEAN_VERSION="$(printf '%s' "$VERSION" | tr -c 'A-Za-z0-9._-' '_')"
+          if [ -z "$CLEAN_NAME" ]; then CLEAN_NAME="Loconautics-Custom-Addon"; fi
+          # Name shown in the in-game Mods list (quotes, $, backslashes, | and & removed)
+          CLEAN_MOD_NAME="$(printf '%s' "$MOD_NAME" | tr -d '"\\$`|&\r\n')"
+          if [ -z "$CLEAN_MOD_NAME" ]; then CLEAN_MOD_NAME="Loconautics Custom Addon"; fi
+          echo "MOD_NAME=${CLEAN_MOD_NAME}" >> "$GITHUB_ENV"
+          echo "Mod name in the game: ${CLEAN_MOD_NAME}"
+          if [ -n "$CLEAN_VERSION" ]; then
+            OUT_NAME="${CLEAN_NAME}-${CLEAN_VERSION}"
+          else
+            OUT_NAME="${CLEAN_NAME}"
+          fi
+          echo "OUT_NAME=${OUT_NAME}" >> "$GITHUB_ENV"
+
+          # "a | b | c" (or one entry per line)  ->  markdown bullets
+          printf '%s' "$CHANGELOG" \
+            | tr -d '\r' \
+            | tr '|' '\n' \
+            | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+            | sed '/^$/d' \
+            | sed 's/^/- /' > changelog.md
+          if [ ! -s changelog.md ]; then echo "- No changelog provided" > changelog.md; fi
+
+          echo "Output jar: ${OUT_NAME}.jar"
+          echo "Changelog:"
+          cat changelog.md
+
+      - name: Locate the mod files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          LOG="$GITHUB_WORKSPACE/build.log"
+          MODS_RE='(^|/)META-INF/(neoforge\.)?mods\.toml$'
+          shopt -s nullglob
+
+          # shortest path first
+          shortest() { awk '{print length($0), $0}' | sort -n | cut -d' ' -f2- | sed -n 1p; }
+
+          # 1. extracted files in the repo
+          META="$(find . -maxdepth 5 -type f \( -path '*/META-INF/neoforge.mods.toml' -o -path '*/META-INF/mods.toml' \) -not -path './.git/*' | shortest)"
+          if [ -n "$META" ]; then
+            DIR="$(dirname "$(dirname "$META")")"
+            echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+            echo "SOURCE_DESC=extracted mod files in $DIR" >> "$GITHUB_ENV"
+            echo "Using the extracted mod files in: $DIR" | tee -a "$LOG"
+            exit 0
+          fi
+
+          # 2. a zip or jar in the repo that holds the mod
+          PICK=""
+          DESC=""
+          CANDIDATES="$(find . -maxdepth 3 -type f \( -iname '*.zip' -o -iname '*.jar' \) -not -path './.git/*' | sort -V)"
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            LIST="$(unzip -Z1 "$f" 2>/dev/null || true)"
+            if grep -Eq "$MODS_RE" <<< "$LIST"; then PICK="$f"; fi
+          done <<< "$CANDIDATES"
+          if [ -n "$PICK" ]; then
+            DESC="$PICK"
+            echo "Using the mod inside: $PICK" | tee -a "$LOG"
+          fi
+
+          # 3. nothing in the repo: download the official release jar
+          if [ -z "$PICK" ]; then
+            echo "No mod in the repo. Trying the official releases of $UPSTREAM_REPO" | tee -a "$LOG"
+            TAG="$RELEASE_TAG"
+            if [ -z "$TAG" ]; then
+              TAG="$(gh release list --repo "$UPSTREAM_REPO" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty' 2>>"$LOG" || true)"
+            fi
+            if [ -z "$TAG" ]; then
+              TAG="$(gh release list --repo "$UPSTREAM_REPO" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty' 2>>"$LOG" || true)"
+            fi
+            if [ -n "$TAG" ]; then
+              echo "Downloading the jar from release $TAG" | tee -a "$LOG"
+              DL="$RUNNER_TEMP/download"
+              rm -rf "$DL"
+              mkdir -p "$DL"
+              if gh release download "$TAG" --repo "$UPSTREAM_REPO" --pattern '*.jar' --dir "$DL" >> "$LOG" 2>&1; then
+                for f in "$DL"/*.jar; do
+                  case "$f" in
+                    *-sources.jar|*-javadoc.jar|*-dev.jar|*-slim.jar) continue ;;
+                  esac
+                  PICK="$f"
+                  break
+                done
+                if [ -n "$PICK" ]; then DESC="official release $TAG of $UPSTREAM_REPO"; fi
+              fi
+            fi
+          fi
+
+          if [ -n "$PICK" ]; then
+            EXTRACT="$RUNNER_TEMP/modsrc"
+            rm -rf "$EXTRACT"
+            mkdir -p "$EXTRACT"
+            unzip -q "$PICK" -d "$EXTRACT"
+            META="$(find "$EXTRACT" -maxdepth 5 -type f \( -path '*/META-INF/neoforge.mods.toml' -o -path '*/META-INF/mods.toml' \) | shortest)"
+            if [ -z "$META" ]; then
+              echo "::error::$PICK does not look like a NeoForge mod (no META-INF/neoforge.mods.toml)" | tee -a "$LOG"
+              exit 1
+            fi
+            DIR="$(dirname "$(dirname "$META")")"
+            echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+            echo "SOURCE_DESC=$DESC" >> "$GITHUB_ENV"
+            echo "Mod found: $DESC" | tee -a "$LOG"
+            exit 0
+          fi
+
+          {
+            echo "ERROR: no mod found in this repo, and none could be downloaded from"
+            echo "the official releases of $UPSTREAM_REPO (see the lines above for why)."
+            echo
+            echo "Fix: upload your mod zip (for example loconautics-0_1_4BETA.zip) to the repo root:"
+            echo "  GitHub > your repo > Add file > Upload files > pick the zip > Commit."
+            echo "It must contain META-INF/neoforge.mods.toml (the finished mod, not source code)."
+            echo
+            echo "Files in the repo (top 3 levels):"
+            find . -maxdepth 3 -not -path './.git/*' | sort | sed -n 1,200p
+          } | tee -a "$LOG"
+          echo "::error::No mod found in the repo or the official releases (see the log)"
+          exit 1
+
+      - name: Rename the mod and apply the icon
+        shell: bash
+        run: |
+          # Icon: custom_icon.png in the repo root wins, otherwise the built-in brass train
+          DEST="$PROJECT_DIR/icon.png"
+          mkdir -p "$(dirname "$DEST")"
+          if [ -f "$ICON_SOURCE" ]; then
+            cp "$ICON_SOURCE" "$DEST"
+            echo "Icon: copied $ICON_SOURCE"
+          else
+            base64 -d > "$DEST" <<'ICON_B64'
+          iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAMAAAD04JH5AAAAXVBMVEX64pbe1sjsyG7Jmj6OZCJc
+          Ph40JBYuIBUtHxQsHxQsHhQrHhMrHRMqHRMpHRIpHBIoHBIoGxInGxEmGhElGhAlGRAkGRAkGBAj
+          GA8iGA8iFw8hFw4hFg4gFg4cFhJAw9G/AAAB/klEQVR42u2Xa3uCMAxGRdycIHP3+/z/P9OhqyRt
+          0jKfsgTI+URLm/coLZfF+o8UR9bZWIgL3PTgFNoduVYO9AsULCYwD4GimL7AJgofv8mEboHh4zUI
+          VCxUcJUdvQL0Xz9vgWoQ5AVqBhxeD4ZeAahQ1/MUcAp1PW2BbYQlwTYz8gJNBEqgyYxugabZezSN
+          CcxNACv0L7uMYgK6BG4TQIHw7Kkg188BR8oL7BJAAXwGF42d84EjxysQL7vblSx4nAnIC9wlgAJd
+          L7244DxeANefusA1Yp4CizNaBe4TQIHVD3A5ce12Hi+A6+sW8P/iNqBvezwCDwSrM0MI4CwT0C6A
+          HyN9t2HHOAXcLSePQPgwmpcAhTaBx4ChBXCaCZiACcgLPAUMLYDTTEBe4Jkg3wtJWXafNa4HZ2kX
+          uBwXD1XGK4A/T+O9UADGd21tAi8E+wB/QcV6w2XnL0mYNQYBeltxmy2cF7bGKOAfcb2xC6RV4JUA
+          brWwSBhalssEWABmyQu8BeCbjZsUD2jH4Cr8JcDj9AnAeFcmfQl4gXAb6hbAD5S2TP9t6P8U+lbs
+          j9Il4D9SqTKnEnRvSoEapUeAf7nCN5F4bzgXxvs/TofA+y+xF8xLXslSo1yuvMAH4OrI/xw7TMAE
+          5AU+hTEBE5AX+BLGBOQFvoUxARMwAXGBA6/PaQJpRbBmAAAAAElFTkSuQmCC
+          ICON_B64
+            echo "Icon: no $ICON_SOURCE in the repo, used the built-in brass train icon"
+          fi
+
+          # Rewrite displayName and logoFile in the mod's neoforge.mods.toml
+          # (the mod id is NOT touched, the mod's code depends on it)
+          cat > "$RUNNER_TEMP/patch_mod.py" <<'PYEOF'
+          import re, sys
+
+          path, name, logo = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(path, encoding="utf-8") as fh:
+              lines = fh.read().split("\n")
+
+          # mark lines that sit inside a multi-line string, so they are never edited
+          open_q, inside = None, []
+          for l in lines:
+              inside.append(open_q is not None)
+              if open_q is None:
+                  for q in ("\x27\x27\x27", '"""'):
+                      if l.count(q) % 2 == 1:
+                          open_q = q
+                          break
+              elif l.count(open_q) % 2 == 1:
+                  open_q = None
+
+          head = next((i for i, l in enumerate(lines)
+                       if not inside[i] and re.match(r"\s*\[\[mods\]\]\s*(#.*)?$", l)), None)
+          if head is None:
+              print("no [[mods]] block in " + path)
+              sys.exit(2)
+          end = next((j for j in range(head + 1, len(lines))
+                      if not inside[j] and re.match(r"\s*\[", lines[j])), len(lines))
+
+          missing = []
+          for key, val in (("displayName", name), ("logoFile", logo)):
+              esc = val.replace("\\", "\\\\").replace('"', '\\"')
+              new = key + '="' + esc + '"'
+              for k in range(head + 1, end):
+                  if not inside[k] and re.match(r"\s*" + key + r"\s*=", lines[k]):
+                      indent = re.match(r"\s*", lines[k]).group(0)
+                      lines[k] = indent + new
+                      break
+              else:
+                  missing.append(new)
+          for new in reversed(missing):
+              lines.insert(head + 1, new)
+
+          with open(path, "w", encoding="utf-8") as fh:
+              fh.write("\n".join(lines))
+
+          blk = "\n".join(lines[head:end + len(missing)])
+          m = re.search(r"modId\s*=\s*[\"\x27]([^\"\x27]+)", blk)
+          print("patched " + path + ": modId=" + (m.group(1) if m else "?") + ", displayName=" + name + ", logoFile=" + logo)
+
+          PYEOF
+          TOML="$PROJECT_DIR/META-INF/neoforge.mods.toml"
+          if [ ! -f "$TOML" ]; then TOML="$PROJECT_DIR/META-INF/mods.toml"; fi
+          python3 "$RUNNER_TEMP/patch_mod.py" "$TOML" "$MOD_NAME" "icon.png" | tee -a "$GITHUB_WORKSPACE/build.log"
+
+      - name: Pack the jar
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR"
+          OUT="$GITHUB_WORKSPACE/dist/${OUT_NAME}.jar"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          rm -f "$OUT"
+
+          # A jar needs a manifest, and it goes in first
+          if [ ! -f META-INF/MANIFEST.MF ]; then
+            mkdir -p META-INF
+            printf 'Manifest-Version: 1.0\r\n\r\n' > META-INF/MANIFEST.MF
+          fi
+          zip -X -q "$OUT" META-INF/MANIFEST.MF
+          zip -X -q -r "$OUT" . \
+            -x 'META-INF/MANIFEST.MF' '.git*' 'dist/*' 'build.log' 'changelog.md' \
+               'custom_icon.png' 'README*' '*.zip'
+
+          unzip -tq "$OUT"
+          echo "Packed $(unzip -Z1 "$OUT" | wc -l) files into $OUT" | tee -a "$GITHUB_WORKSPACE/build.log"
+
+      - name: Check the jar and write the summary
+        shell: bash
+        run: |
+          JAR="dist/${OUT_NAME}.jar"
+          if [ ! -f "$JAR" ]; then
+            echo "::error::$JAR was not created"
+            exit 1
+          fi
+
+          # The icon must be inside the finished jar
+          # (list into a variable first: piping into grep -q can end the pipe early)
+          LIST="$(unzip -Z1 "$JAR")"
+          if ! grep -qx 'icon.png' <<< "$LIST"; then
+            echo "::error::icon.png is not inside $JAR"
+            exit 1
+          fi
+          echo "icon.png is inside the jar"
+
+          # Show what the game will read from the finished jar
+          unzip -p "$JAR" META-INF/neoforge.mods.toml > "$RUNNER_TEMP/final.toml" 2>/dev/null \
+            || unzip -p "$JAR" META-INF/mods.toml > "$RUNNER_TEMP/final.toml"
+          INFO="$(grep -E '^[[:space:]]*(modId|displayName|logoFile)[[:space:]]*=' "$RUNNER_TEMP/final.toml" | sed 's/^[[:space:]]*//' || true)"
+          echo "$INFO"
+          if ! grep -qF "displayName=\"${MOD_NAME}\"" "$RUNNER_TEMP/final.toml"; then
+            echo "::error::displayName in the jar is not '${MOD_NAME}'"
+            exit 1
+          fi
+          MODID="$(grep -m1 -E '^[[:space:]]*modId' "$RUNNER_TEMP/final.toml" | sed -E "s/.*=[[:space:]]*[\"']([^\"']+).*/\1/")"
+
+          WARN=""
+          case "$SOURCE_DESC" in
+            official*)
+              WARN="Your repo has no mod of its own, so this jar is the official Loconautics release renamed. It contains NO addon code. Put your addon's mod files (or Gradle source) in the repo."
+              echo "::warning::$WARN" ;;
+          esac
+          if [ "$MODID" = "loconautics" ]; then
+            echo "::warning::This jar uses the mod id 'loconautics', the same as the original Loconautics. Remove the original Loconautics jar from your mods folder or the game will see a duplicate mod."
+          fi
+
+          {
+            echo "## ${OUT_NAME}.jar built"
+            echo
+            echo "> **Packed, not compiled.** Made from: ${SOURCE_DESC}."
+            echo "> The code is unchanged. To compile source code use build-gradle.yml."
+            echo
+            echo "### In-game info"
+            echo '```'
+            echo "$INFO"
+            echo '```'
+            if [ "$MODID" = "loconautics" ]; then
+              echo "> Same mod id as the original Loconautics: do not install both jars together."
+            fi
+            if [ -n "$WARN" ]; then echo "> **Warning:** $WARN"; fi
+            echo
+            echo "### Changelog"
+            cat changelog.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Success: the plain .jar, not zipped (needs upload-artifact v7)
+      - name: Upload the jar
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ env.OUT_NAME }}.jar
+          archive: false
+          if-no-files-found: error
+
+      - name: Publish release (optional)
+        if: ${{ inputs.publish_release }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}-${{ github.run_attempt }}" \
+            "dist/${OUT_NAME}.jar" \
+            --title "${OUT_NAME}" \
+            --notes-file changelog.md \
+            --target "$GITHUB_SHA"
+
+      # Failure: a log file, not zipped
+      - name: Collect failure log
+        if: failure()
+        shell: bash
+        run: |
+          LOG="build-failed-${{ github.run_number }}.log"
+          {
+            echo "BUILD FAILED"
+            echo "Run:    $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "Commit: $GITHUB_SHA"
+            echo "Name:   ${OUT_NAME:-unknown}"
+            echo "Source: ${SOURCE_DESC:-not found yet}"
+            echo
+            echo "-------- Build output --------"
+            if [ -f build.log ]; then
+              cat build.log
+            else
+              echo "No build output was written. The failure happened in an early step"
+              echo "(checkout or name/changelog prep). Open the run page for details."
+            fi
+          } > "$LOG"
+          echo "FAIL_LOG=$LOG" >> "$GITHUB_ENV"
+
+      - name: Upload failure log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.FAIL_LOG }}
+          archive: false
+          if-no-files-found: warn
